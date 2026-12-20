@@ -187,23 +187,21 @@ fn classify_probe(status: u16, body: &str) -> &'static str {
     }
 }
 
+fn valid_percent(value: f64) -> bool {
+    value.is_finite() && (0.0..=100.0).contains(&value)
+}
+
 /// Whether every window this account exposes is below its floor. A weekly-only
 /// plan has no five-hour window, so that is healthy too.
 fn reading_is_above_floors(account: &CodexRotationAccount, snapshot: &UsageSnapshot) -> bool {
     let five_hour_ok = match snapshot.five_hour_used {
         Some(used) => {
-            used.is_finite()
-                && (0.0..=100.0).contains(&used)
-                && used < 100.0 - f64::from(account.five_hour_min_remaining)
+            valid_percent(used) && used < 100.0 - f64::from(account.five_hour_min_remaining)
         }
         None => snapshot.weekly_used.is_some(),
     };
     let weekly_ok = match snapshot.weekly_used {
-        Some(used) => {
-            used.is_finite()
-                && (0.0..=100.0).contains(&used)
-                && used < 100.0 - f64::from(account.weekly_min_remaining)
-        }
+        Some(used) => valid_percent(used) && used < 100.0 - f64::from(account.weekly_min_remaining),
         None => false,
     };
     five_hour_ok && weekly_ok
@@ -257,19 +255,21 @@ pub fn choose_target(
                 runtime.probe_overrides.remove(&account.account_id);
             }
         }
-        let complete = usage.get(&account.account_id).and_then(|snapshot| {
-            let five = snapshot.five_hour_used?;
-            let weekly = snapshot.weekly_used?;
-            (five.is_finite()
-                && weekly.is_finite()
-                && (0.0..=100.0).contains(&five)
-                && (0.0..=100.0).contains(&weekly))
-            .then_some((five, weekly))
-        });
-        let Some((five, weekly)) = complete else {
+        let Some(snapshot) = usage.get(&account.account_id) else {
             runtime.reset_confirmations.remove(&account.account_id);
             continue;
         };
+        let five_hour = snapshot
+            .five_hour_used
+            .filter(|used| valid_percent(*used));
+        let weekly = snapshot.weekly_used.filter(|used| valid_percent(*used));
+        let weekly_only = snapshot.five_hour_used.is_none() && weekly.is_some();
+        // A complete reading has both windows, or weekly-only has no five-hour
+        // window to report. Partial or invalid readings cannot confirm a reset.
+        if weekly.is_none() || (five_hour.is_none() && !weekly_only) {
+            runtime.reset_confirmations.remove(&account.account_id);
+            continue;
+        }
         let exhausted = runtime
             .exhausted_until
             .entry(account.account_id.clone())
@@ -278,17 +278,25 @@ pub fn choose_target(
             .reset_confirmations
             .entry(account.account_id.clone())
             .or_default();
-        confirm_reset(
-            &mut exhausted.five_hour,
-            &mut confirmation.five_hour,
-            five,
-            account.five_hour_min_remaining,
-            now,
-        );
+        match five_hour {
+            Some(five) => confirm_reset(
+                &mut exhausted.five_hour,
+                &mut confirmation.five_hour,
+                five,
+                account.five_hour_min_remaining,
+                now,
+            ),
+            None => {
+                // A weekly-only plan has no five-hour window. Drop any stale
+                // exhaustion remembered from an earlier five-hour-capable plan.
+                exhausted.five_hour = None;
+                confirmation.five_hour = None;
+            }
+        }
         confirm_reset(
             &mut exhausted.weekly,
             &mut confirmation.weekly,
-            weekly,
+            weekly.expect("checked above"),
             account.weekly_min_remaining,
             now,
         );
@@ -334,7 +342,7 @@ pub fn choose_target(
         }
         if !blocked {
             match snapshot.five_hour_used {
-                Some(used) => {
+                Some(used) if valid_percent(used) => {
                     let floor = 100.0 - f64::from(account.five_hour_min_remaining);
                     if used >= floor {
                         let until = snapshot.five_hour_reset.unwrap_or(now + 5 * 3600 * 1000);
@@ -348,7 +356,7 @@ pub fn choose_target(
                 // a weekly reading proving telemetry succeeded. With no
                 // reading at all it stays a failure and we fail closed.
                 None if snapshot.weekly_used.is_some() => {}
-                None => blocked = true,
+                Some(_) | None => blocked = true,
             }
         }
 
@@ -364,7 +372,7 @@ pub fn choose_target(
             }
             if !blocked {
                 match snapshot.weekly_used {
-                    Some(used) => {
+                    Some(used) if valid_percent(used) => {
                         let floor = 100.0 - f64::from(account.weekly_min_remaining);
                         if used >= floor {
                             let until = snapshot.weekly_reset.unwrap_or(now + 7 * 24 * 3600 * 1000);
@@ -373,7 +381,7 @@ pub fn choose_target(
                             next_reset = min_reset(next_reset, Some(until));
                         }
                     }
-                    None => blocked = true,
+                    Some(_) | None => blocked = true,
                 }
             }
         }
@@ -1215,6 +1223,60 @@ mod tests {
         assert_eq!(exhausted.five_hour, None);
         assert_eq!(exhausted.weekly, Some(2_000_000));
         assert_eq!(decision.next_reset, Some(2_000_000));
+    }
+
+    #[test]
+    fn weekly_only_reading_clears_stale_weekly_exhaustion() {
+        let config = config(vec![account("a", 1, 5, 5)]);
+        let readings = HashMap::from([("a".to_string(), weekly_only(0.0))]);
+        let mut runtime = RotationRuntime::default();
+        runtime.exhausted_until.insert(
+            "a".to_string(),
+            ExhaustedUntil {
+                five_hour: None,
+                weekly: Some(2_000_000),
+            },
+        );
+        // The first reading starts reset confirmation but the sticky block
+        // remains until a second complete reading confirms the drop.
+        assert!(choose_target(&config, &readings, &mut runtime, 0).paused);
+        let decision = choose_target(&config, &readings, &mut runtime, 5_000);
+        assert_eq!(decision.target.as_deref(), Some("a"));
+        assert!(!decision.paused);
+        assert_eq!(
+            runtime
+                .exhausted_until
+                .get("a")
+                .copied()
+                .unwrap_or_default()
+                .weekly,
+            None
+        );
+    }
+
+    #[test]
+    fn weekly_only_account_ignores_stale_five_hour_exhaustion() {
+        let config = config(vec![account("a", 1, 5, 5)]);
+        let readings = HashMap::from([("a".to_string(), weekly_only(0.0))]);
+        let mut runtime = RotationRuntime::default();
+        runtime.exhausted_until.insert(
+            "a".to_string(),
+            ExhaustedUntil {
+                five_hour: Some(1_000_000),
+                weekly: None,
+            },
+        );
+        let decision = choose_target(&config, &readings, &mut runtime, 0);
+        assert_eq!(decision.target.as_deref(), Some("a"));
+        assert!(!decision.paused);
+        assert_eq!(
+            runtime
+                .exhausted_until
+                .get("a")
+                .copied()
+                .unwrap_or_default(),
+            ExhaustedUntil::default()
+        );
     }
 
     #[test]
